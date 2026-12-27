@@ -1,0 +1,99 @@
+/// Subtitles: the words of a recording as lines that are read while they are said.
+namespace vein
+
+/// What stands on the screen from `start` to `end`, in milliseconds.
+pub struct Cue { pub start: u64, pub end: u64, pub lines: Vec<str> }
+
+/// Most characters of a line, lines of a cue, and milliseconds of one.
+priv const WIDTH: u64 = 42
+priv const LINES: u64 = 2
+priv const LONGEST_CUE: u64 = 7000
+/// A cue stays at least so long, unless the next one begins.
+priv const SHORTEST_CUE: u64 = 1000
+/// Milliseconds of silence after which the next words are a new cue.
+priv const SILENCE: u64 = 600
+
+/// The cues of a recording, in order. None overlaps the next. `space` is what stands between two parts, see [[decoder.space]].
+pub fn cues(said: [Said], space: str) -> Vec<Cue> {
+    let words = pieces(said, space)
+    let all: Vec<Cue> = []
+    for i in 0..words.len() {
+        let w = words[i]
+        let (start, end) = (w.start / MILLISECOND, w.end / MILLISECOND)
+        if i > 0 {
+            let c = all[all.len() - 1]
+            // A sentence that begins when the one before does would leave that no time on the screen.
+            let ended = start > c.start && decoder.ends_sentence(words[i - 1].text, w.text)
+            if !ended && start <= c.end + SILENCE && end <= c.start + LONGEST_CUE && c.has_room(w.text) {
+                all[all.len() - 1].add(w.text, end)
+                continue
+            }
+        }
+        all.push(Cue { start, end: std.num.min(end, start + LONGEST_CUE), lines: [std.text.trim_start(w.text)] })
+    }
+    for i in 0..all.len() {
+        let next = if i + 1 < all.len() { all[i + 1].start } else { u64.MAX }
+        all[i].end = std.num.min(std.num.max(all[i].end, all[i].start + SHORTEST_CUE), next)
+    }
+    all
+}
+/// Samples in a millisecond.
+priv const MILLISECOND: u64 = audio.RATE / 1000
+
+priv fn Cue.fits(c: Cue, word: str) -> bool { std.text.char_count(c.lines[c.lines.len() - 1]) + std.text.char_count(word) <= WIDTH }
+priv fn Cue.has_room(c: Cue, word: str) -> bool { c.lines.len() < LINES || c.fits(word) }
+priv fn Cue.add(mut c: Cue, word: str, end: u64) {
+    if c.fits(word) { c.lines[c.lines.len() - 1].push(word) } else { c.lines.push(std.text.trim_start(word)) }
+    c.end = end
+}
+
+/// All words, with those that are longer than a line in pieces that take their share of its time.
+priv fn pieces(said: [Said], space: str) -> Vec<Word> {
+    let all: Vec<Word> = []
+    for s in said {
+        for i in 0..s.words.len() {
+            let w = s.words[i]
+            // An empty line would end the cue.
+            let text = w.text.replace("\n", " ")
+            if i == 0 && !all.is_empty() { text = "$space$text" }
+            let letters = std.text.char_count(text)
+            if std.text.char_count(std.text.trim_start(text)) <= WIDTH { all.push(Word { text, start: w.start, end: w.end }); continue }
+            let (piece, before, n) = ("", 0u64, 0u64)
+            for c in text.chars() {
+                piece.push_char(c)
+                n += 1
+                if n - before < WIDTH && n < letters { continue }
+                all.push(Word { text: std.mem.take(mut piece), start: w.start + (w.end - w.start) * before / letters, end: w.start + (w.end - w.start) * n / letters })
+                before = n
+            }
+        }
+    }
+    all
+}
+
+/// The cues as a file of SubRip.
+pub fn srt(cues: [Cue]) -> str {
+    let out = ""
+    for i in 0..cues.len() { out.push("${i + 1}\n${clock(cues[i].start, ",")} --> ${clock(cues[i].end, ",")}\n${std.text.join(cues[i].lines, "\n")}\n\n") }
+    out
+}
+
+/// The cues as a file of WebVTT, in which `&` and `<` begin something else than text.
+pub fn vtt(cues: [Cue]) -> str {
+    let out = "WEBVTT\n\n"
+    for c in cues {
+        let text = std.text.join(c.lines, "\n").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out.push("${clock(c.start, ".")} --> ${clock(c.end, ".")}\n$text\n\n")
+    }
+    out
+}
+
+/// Milliseconds as 01:02:35,040.
+priv fn clock(ms: u64, point: str) -> str {
+    let out = ""
+    for (n, digits, after) in [(ms / 3_600_000, 2u64, ":"), (ms / 60_000 % 60, 2, ":"), (ms / 1000 % 60, 2, point.clone()), (ms % 1000, 3, "")] {
+        out.push_u64_pad_start(n, digits, std.text.Char('0'))
+        out.push(after)
+    }
+    out
+}

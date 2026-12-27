@@ -21,8 +21,10 @@ priv enum Command {
         multiply: encoder.Multiply
         @cli.Command(value_name: "FOLDER", help: "Encoder for the Neural Engine instead of the installed one")
         neural: Option<str>
-        @cli.Command(help: "Print a line of JSON per file: times from sound in memory to text, and the text")
+        @cli.Command(conflicts: "format", help: "The same as --format json")
         timing: bool
+        @cli.Command(default: "text", help: "text and json print a line per file. json has the times of the words, and those from sound in memory to text. srt and vtt are the subtitles of one FILE")
+        format: Format
     }
     /// Find the fastest number of layers for the Neural Engine on this Mac. Prints a line of JSON: the seconds of sound that are
     /// transcribed in a second by the GPU alone and by both units, null where the text was wrong.
@@ -33,6 +35,8 @@ priv enum Command {
         neural: Option<str>
     }
 }
+
+@derive(Copy, Eq, cli.Value) priv enum Format { Text, Json, Srt, Vtt }
 
 /// Where the app keeps the model and the encoder for the Neural Engine.
 priv fn installed(what: str) -> str needs { std.sys.Env } {
@@ -127,7 +131,7 @@ priv fn for_files(gpu: metal.Gpu, path: str, layers: u64, duration: std.sync.Cha
 }
 
 /// Returns whether every file has its text. Requests from standard input have their failures in the answers alone.
-priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder: str, layers: u64, multiply: encoder.Multiply, custom: Option<str>, timing: bool) -> bool
+priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder: str, layers: u64, multiply: encoder.Multiply, custom: Option<str>, format: Format) -> bool
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
     fails { neural.Error, metal.Error, model.Error, audio.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.io.TooLong }
 {
@@ -161,10 +165,10 @@ priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder
     let encoder = opened?
     if !files.is_empty() {
         let spoken = language ?? "auto"
-        let all = reply(mut engine, m, Request { file: files[0].clone(), language: spoken.clone(), mode }, move first, settings, encoder, timing)?
+        let all = reply(mut engine, m, Request { file: files[0].clone(), language: spoken.clone(), mode }, move first, settings, encoder, format)?
         for file in files[1..] {
             let read = try sound(file, { _ => {} })
-            if !reply(mut engine, m, Request { file: file.clone(), language: spoken.clone(), mode }, move read, settings, encoder, timing)? { all = false }
+            if !reply(mut engine, m, Request { file: file.clone(), language: spoken.clone(), mode }, move read, settings, encoder, format)? { all = false }
         }
         return all
     }
@@ -174,13 +178,13 @@ priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder
     scope {
         let ready = fork { keep_ready(memory, used) }
         defer std.tasks.Task.join_ok(move ready)
-        answer_lines(mut engine, m, settings, encoder, timing, used)?
+        answer_lines(mut engine, m, settings, encoder, format, used)?
     }
     true
 }
 
 /// Answers requests from standard input until it ends, and says on `used` when the engine was last at work.
-priv fn answer_lines(mut engine: Engine, m: model.Model, settings: schedule.Settings, encoder: Option<neural.Encoder>, timing: bool, used: std.sync.Channel<()>)
+priv fn answer_lines(mut engine: Engine, m: model.Model, settings: schedule.Settings, encoder: Option<neural.Encoder>, format: Format, used: std.sync.Channel<()>)
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.Unsafe, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, std.io.TooLong }
 {
@@ -189,7 +193,7 @@ priv fn answer_lines(mut engine: Engine, m: model.Model, settings: schedule.Sett
     let _ = used.try_send(())
     while lines.next_line()? is .Some(line) {
         match try Request.parse(line) {
-            .Ok(r) => { let _ = reply(mut engine, m, r, try sound(r.file, { _ => {} }), settings, encoder, timing)? }
+            .Ok(r) => { let _ = reply(mut engine, m, r, try sound(r.file, { _ => {} }), settings, encoder, format)? }
             .Err(why) => std.sys.Stdio.write_out("${std.json.encode(why)}\n")?
         }
         let _ = used.try_send(())
@@ -198,22 +202,24 @@ priv fn answer_lines(mut engine: Engine, m: model.Model, settings: schedule.Sett
 
 /// Prints the answer to one request, or why there is none. Returns whether there is one. The next request finds the engine as it was.
 priv fn reply(
-    mut engine: Engine, m: model.Model, r: Request, move read: Result<Vec<f32>, Failure>, settings: schedule.Settings, encoder: Option<neural.Encoder>, timing: bool
+    mut engine: Engine, m: model.Model, r: Request, move read: Result<Vec<f32>, Failure>, settings: schedule.Settings, encoder: Option<neural.Encoder>, format: Format
 ) -> bool
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.Unsafe, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let failure = try { answer(mut engine, m, r, (move read)?, settings, encoder, timing)?; return true } catch {
+    let failure = try { answer(mut engine, m, r, (move read)?, settings, encoder, format)?; return true } catch {
         model.Error { what } => Failure { path: r.file.clone(), kind: "no_such_language", message: what }
         neural.Error { what } | metal.Error { what } => Failure { path: r.file.clone(), kind: "engine_failed", message: what }
         Failure { path, kind, message } => Failure { path, kind, message }
         _ => ?
     }
-    std.sys.Stdio.write_out("${std.json.encode(failure)}\n")?
+    // A file of subtitles has no place for it.
+    let line = std.json.encode(failure)
+    if format is .Srt | .Vtt { std.sys.Stdio.eprintln(line) } else { std.sys.Stdio.write_out("$line\n")? }
     false
 }
 
-/// Prints the text of one file, and a warning if the decoder had no room for all of it or the model may not know the language.
-priv fn answer(mut engine: Engine, m: model.Model, r: Request, samples: [f32], settings: schedule.Settings, encoder: Option<neural.Encoder>, timing: bool)
+/// Prints the text of one file in the `format`, and a warning if the decoder had no room for all of it or the model may not know the language.
+priv fn answer(mut engine: Engine, m: model.Model, r: Request, samples: [f32], settings: schedule.Settings, encoder: Option<neural.Encoder>, format: Format)
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.Unsafe, std.tasks.Tasks }
     fails { neural.Error, metal.Error, model.Error, std.sys.IoError }
 {
@@ -226,18 +232,24 @@ priv fn answer(mut engine: Engine, m: model.Model, r: Request, samples: [f32], s
     let cut: Vec<u64> = [i for i in 0..heard.said.len() if heard.said[i].cut]
     let unknown = is_unknown_language(heard.said)
     let wall_ms = (std.perf.now_ns() - start).to_f64() / 1e6
-    let words: Vec<Spoken> = []
-    for said in heard.said { for w in said.words { words.push(Spoken { text: w.text.clone(), start: in_seconds(w.start), end: in_seconds(w.end) }) } }
-    let line = if timing {
-        std.json.encode(Timing {
-            file: r.file.clone(), seconds: in_seconds(samples.len())
-            neural_layers: settings.layers
-            language: r.language.clone(), mode: match r.mode { .Verbatim => "verbatim", .Clean => "clean" }
-            tokens: heard.tokens, cut: cut.clone(), unknown_language: unknown, sure: [said.sure for said in heard.said], wall_ms, encoder_ms: heard.trace.encoder_ms(), decoder_ms: heard.trace.decoder_ms(), text
-            words
-        })
-    } else { text }
-    std.sys.Stdio.write_out("$line\n")?
+    let out = match format {
+        .Text => "$text\n"
+        .Json => {
+            let words: Vec<Spoken> = []
+            for said in heard.said { for w in said.words { words.push(Spoken { text: w.text.clone(), start: in_seconds(w.start), end: in_seconds(w.end) }) } }
+            let line = std.json.encode(Timing {
+                file: r.file.clone(), seconds: in_seconds(samples.len())
+                neural_layers: settings.layers
+                language: r.language.clone(), mode: match r.mode { .Verbatim => "verbatim", .Clean => "clean" }
+                tokens: heard.tokens, cut: cut.clone(), unknown_language: unknown, sure: [said.sure for said in heard.said], wall_ms, encoder_ms: heard.trace.encoder_ms(), decoder_ms: heard.trace.decoder_ms(), text
+                words
+            })
+            "$line\n"
+        }
+        .Srt => srt(cues(heard.said, decoder.space(texts, r.language)))
+        .Vtt => vtt(cues(heard.said, decoder.space(texts, r.language)))
+    }
+    std.sys.Stdio.write_out(out)?
     for part in cut {
         std.sys.Stdio.eprintln("${r.file}: the text of part ${part + 1} of ${heard.said.len()} was cut, because the decoder had no room left")
     }
@@ -268,8 +280,9 @@ pub fn main() -> u8 {
     provide { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.PoolTasks } {
         try {
             match cli.parse<Command>(std.os.args())? {
-                .Transcribe { files, language, mode, model, layers, multiply, neural, timing } => {
-                    if !transcribe(files, language, mode, model ?? installed("model"), layers, multiply, neural, timing)? { return 1 }
+                .Transcribe { files, language, mode, model, layers, multiply, neural, timing, format } => {
+                    if format is .Srt | .Vtt && files.len() != 1 { std.sys.Stdio.eprintln("srt and vtt take one FILE"); return 2 }
+                    if !transcribe(files, language, mode, model ?? installed("model"), layers, multiply, neural, if timing { .Json } else { format })? { return 1 }
                 }
                 .Tune { model, neural } => tune(model ?? installed("model"), neural ?? installed_encoder())?
             }

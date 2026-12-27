@@ -66,8 +66,13 @@ pub fn Vocabulary.pieces(v: Vocabulary, tokens: [u32]) -> Vec<Piece> {
 /// what it heard, and the text itself has to show it.
 pub fn join(parts: [str], language: str) -> str {
     let spoken: Vec<str> = [p.clone() for p in parts if !p.is_empty()]
-    let spaced = match language { "zh" | "ja" => false, "auto" => !is_chinese_or_japanese(spoken), _ => true }
-    std.text.join(spoken, if spaced { " " } else { "" })
+    std.text.join(spoken, space(spoken, language))
+}
+
+/// What stands between two of the `parts`.
+pub fn space(parts: [str], language: str) -> str {
+    let spaced = match language { "zh" | "ja" => false, "auto" => !is_chinese_or_japanese(parts), _ => true }
+    if spaced { " " } else { "" }
 }
 
 /// Whether most letters are Chinese or Japanese, which decides it in Transformers too.
