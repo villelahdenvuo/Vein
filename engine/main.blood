@@ -86,14 +86,28 @@ priv struct Timing {
 /// A file to transcribe.
 priv struct Request { file: str, language: str, mode: model.Mode }
 
-priv fn Request.parse(line: str) -> Request fails { BadLine } {
+fn Request.parse(line: str) -> Request fails { Failure } {
     let parts = line.split("\t")
-    if parts.len() != 3 { fail BadLine { line: line.clone() } }
-    let mode: model.Mode = cli.Value.read([parts[1].clone()]) catch { _ => fail BadLine { line: line.clone() } }
+    let bad = Failure { path: if parts.len() == 3 { parts[2].clone() } else { "" }, kind: "bad_request", message: "not LANGUAGE<tab>MODE<tab>FILE: $line" }
+    if parts.len() != 3 { fail bad }
+    let mode: model.Mode = cli.Value.read([parts[1].clone()]) catch { _ => fail bad }
     Request { language: parts[0].clone(), mode, file: parts[2].clone() }
 }
 
-priv struct BadLine { line: str }
+/// Why one file has no text, as a line of JSON in place of its answer. The kinds are the codes of the app's command (app/answer.blood).
+@derive(std.Json) priv struct Failure { path: str, kind: str, message: str }
+
+/// The sound of a file. Tells how long the file claims to be before decoding it.
+priv fn sound(path: str, tell: |f64|) -> Vec<f32> needs { audio.Sys, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (kind, message) = try { return audio.read_reporting(path, tell)? } catch {
+        audio.Unreadable.UnknownKind => ("unknown_kind", "macOS does not open files like $path")
+        audio.Unreadable.Damaged => ("unreadable_sound", "macOS cannot read the sound in $path")
+        audio.Unreadable.NoSound => ("no_sound", "there is no sound in $path")
+        audio.Incomplete {} => ("incomplete_sound", "cannot read all of $path")
+        std.sys.IoError { kind, .. } => (match kind { .NotFound => "no_such_file", .Denied => "not_allowed", _ => "system" }, "$path: ${kind.message()}")
+    }
+    fail Failure { path: path.clone(), kind, message }
+}
 
 /// Below this, a single file finishes on the GPU before opening the Neural Engine can pay for itself.
 pub const COLD_SECONDS: u64 = 2 * audio.LONGEST / audio.RATE
@@ -112,9 +126,10 @@ priv fn for_files(gpu: metal.Gpu, path: str, layers: u64, duration: std.sync.Cha
     .Some(opened)
 }
 
-priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder: str, layers: u64, multiply: encoder.Multiply, custom: Option<str>, timing: bool)
+/// Returns whether every file has its text. Requests from standard input have their failures in the answers alone.
+priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder: str, layers: u64, multiply: encoder.Multiply, custom: Option<str>, timing: bool) -> bool
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
-    fails { neural.Error, metal.Error, model.Error, audio.Error, std.os.Errno, std.sys.IoError, BadLine, std.Malformed, std.io.TooLong }
+    fails { neural.Error, metal.Error, model.Error, audio.Error, std.os.Errno, std.sys.IoError, std.Malformed, std.io.TooLong }
 {
     let pool = metal.Pool.open()
     defer metal.Pool.close(move pool)
@@ -126,7 +141,7 @@ priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder
     let (engine, first, opened, settings) = scope {
         let reading = fork { provide { std.sys.SystemFs } {
             defer std.sync.Channel.close(duration)
-            if files.is_empty() { [] } else { audio.read_reporting(files[0], { seconds => let _ = duration.try_send(seconds) })? }
+            if files.is_empty() { [] } else { sound(files[0], { seconds => let _ = duration.try_send(seconds) })? }
         } }
         errdefer std.tasks.Task.cancel(move reading)
         let gpu = metal.Gpu.open(metallib()?)?
@@ -146,9 +161,12 @@ priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder
     let encoder = opened?
     if !files.is_empty() {
         let spoken = language ?? "auto"
-        answer(mut engine, m, Request { file: files[0].clone(), language: spoken.clone(), mode }, first?, settings, encoder, timing)?
-        for file in files[1..] { answer(mut engine, m, Request { file: file.clone(), language: spoken.clone(), mode }, audio.read(file)?, settings, encoder, timing)? }
-        return
+        let all = reply(mut engine, m, Request { file: files[0].clone(), language: spoken.clone(), mode }, move first, settings, encoder, timing)?
+        for file in files[1..] {
+            let read = try sound(file, { _ => {} })
+            if !reply(mut engine, m, Request { file: file.clone(), language: spoken.clone(), mode }, move read, settings, encoder, timing)? { all = false }
+        }
+        return all
     }
     let used = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move used)
@@ -158,21 +176,40 @@ priv fn transcribe(files: [str], language: Option<str>, mode: model.Mode, folder
         defer std.tasks.Task.join_ok(move ready)
         answer_lines(mut engine, m, settings, encoder, timing, used)?
     }
+    true
 }
 
 /// Answers requests from standard input until it ends, and says on `used` when the engine was last at work.
 priv fn answer_lines(mut engine: Engine, m: model.Model, settings: schedule.Settings, encoder: Option<neural.Encoder>, timing: bool, used: std.sync.Channel<()>)
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.Unsafe, std.tasks.Tasks }
-    fails { neural.Error, metal.Error, model.Error, audio.Error, std.sys.IoError, BadLine, std.Malformed, std.io.TooLong }
+    fails { std.sys.IoError, std.Malformed, std.io.TooLong }
 {
     defer std.sync.Channel.close(used)
     let lines = std.io.StdinLineReader.new(std.io.Options {})
     let _ = used.try_send(())
     while lines.next_line()? is .Some(line) {
-        let r = Request.parse(line)?
-        answer(mut engine, m, r, audio.read(r.file)?, settings, encoder, timing)?
+        match try Request.parse(line) {
+            .Ok(r) => { let _ = reply(mut engine, m, r, try sound(r.file, { _ => {} }), settings, encoder, timing)? }
+            .Err(why) => std.sys.Stdio.write_out("${std.json.encode(why)}\n")?
+        }
         let _ = used.try_send(())
     }
+}
+
+/// Prints the answer to one request, or why there is none. Returns whether there is one. The next request finds the engine as it was.
+priv fn reply(
+    mut engine: Engine, m: model.Model, r: Request, move read: Result<Vec<f32>, Failure>, settings: schedule.Settings, encoder: Option<neural.Encoder>, timing: bool
+) -> bool
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.Unsafe, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let failure = try { answer(mut engine, m, r, (move read)?, settings, encoder, timing)?; return true } catch {
+        model.Error { what } => Failure { path: r.file.clone(), kind: "no_such_language", message: what }
+        neural.Error { what } | metal.Error { what } => Failure { path: r.file.clone(), kind: "engine_failed", message: what }
+        Failure { path, kind, message } => Failure { path, kind, message }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("${std.json.encode(failure)}\n")?
+    false
 }
 
 /// Prints the text of one file, and a warning if the decoder had no room for all of it or the model may not know the language.
@@ -232,7 +269,7 @@ pub fn main() -> u8 {
         try {
             match cli.parse<Command>(std.os.args())? {
                 .Transcribe { files, language, mode, model, layers, multiply, neural, timing } => {
-                    transcribe(files, language, mode, model ?? installed("model"), layers, multiply, neural, timing)?
+                    if !transcribe(files, language, mode, model ?? installed("model"), layers, multiply, neural, timing)? { return 1 }
                 }
                 .Tune { model, neural } => tune(model ?? installed("model"), neural ?? installed_encoder())?
             }
@@ -243,7 +280,6 @@ pub fn main() -> u8 {
             std.sys.IoError { .. } => 1
             std.Malformed { .. } | std.io.TooLong { .. } => { std.sys.Stdio.eprintln("standard input is not lines of text"); 1 }
             Stopped { .. } => 1
-            BadLine { line } => { std.sys.Stdio.eprintln("not LANGUAGE<tab>MODE<tab>FILE: $line"); 1 }
             usage => cli.report(usage)
         }
     }

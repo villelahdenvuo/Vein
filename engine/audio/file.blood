@@ -200,21 +200,25 @@ priv fn end_of(t: Ref) -> f64 needs { Sys } { Sys.seconds(Sys.end(Sys.range(t)))
 
 /// Reads a file that has to be whole.
 pub fn read(path: str) -> Vec<f32> needs { Sys, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    read_reporting(path, { _ => {} })?
-}
-
-/// Tells how long the file claims to be before decoding it.
-pub fn read_reporting(path: str, tell: |f64|) -> Vec<f32> needs { Sys, std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let sound = try {
-        let file = File.open(path)?
-        defer file.close()
-        tell(file.seconds())
-        file.read()?
-    } catch {
+    read_reporting(path, { _ => {} }) catch {
         std.sys.IoError { kind, .. } => fail Error { what: "$path: ${kind.message()}" }
+        Incomplete {} => fail Error { what: "cannot read all of $path" }
         why => fail Error { what: "cannot read $path: $why" }
     }
-    if sound.missing is .Some(_) || sound.breaks_off { fail Error { what: "cannot read all of $path" } }
+}
+
+/// A file breaks off, or its end cannot be read.
+@derive(Copy, Eq, Show) pub struct Incomplete {}
+
+/// Tells how long the file claims to be before decoding it.
+pub fn read_reporting(path: str, tell: |f64|) -> Vec<f32>
+    needs { Sys, std.sys.Fs, std.tasks.Tasks } fails { Unreadable, Incomplete, std.sys.IoError }
+{
+    let file = File.open(path)?
+    defer file.close()
+    tell(file.seconds())
+    let sound = file.read()?
+    if sound.missing is .Some(_) || sound.breaks_off { fail Incomplete {} }
     sound.samples
 }
 

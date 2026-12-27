@@ -1,0 +1,9 @@
+namespace vein
+
+test "a line that is no request is a failure that names the file, as far as it has one" {
+    let r = Request.parse("es\tverbatim\t/a b.m4a")?
+    assert r.language == "es" && r.mode == .Verbatim && r.file == "/a b.m4a"
+    let answers = [match try Request.parse(line) { .Ok(_) => "", .Err(why) => std.json.encode(why) } for line in ["", "es\tloud\t/a.m4a"]]
+    assert answers[0] == "{\"path\":\"\",\"kind\":\"bad_request\",\"message\":\"not LANGUAGE<tab>MODE<tab>FILE: \"}"
+    assert answers[1].starts_with("{\"path\":\"/a.m4a\",\"kind\":\"bad_request\"")
+}
