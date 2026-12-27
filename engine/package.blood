@@ -5,7 +5,7 @@ Package {
     entry: "vein.main"
     ffi: Ffi {
         symbols: [
-            "memcpy", "mmap", "munmap",
+            "memcpy", "mmap", "munmap", "setpriority",
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain", "objc_release",
             "NSString", "alloc", "initWithBytes:length:encoding:", "UTF8String", "localizedDescription",
             "NSMutableArray", "addObject:", "NSURL", "fileURLWithPath:",

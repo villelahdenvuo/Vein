@@ -25,6 +25,8 @@ priv enum Command {
         timing: bool
         @cli.Command(default: "text", help: "text and json print a line per file. json has the times of the words, and those from sound in memory to text. srt and vtt are the subtitles of one FILE")
         format: Format
+        @cli.Command(help: "Work at macOS's lowest priority, behind the apps that the person uses")
+        background: bool
     }
     /// Find the fastest number of layers for the Neural Engine on this Mac. Prints a line of JSON: the seconds of sound that are
     /// transcribed in a second by the GPU alone and by both units, null where the text was wrong.
@@ -37,6 +39,12 @@ priv enum Command {
 }
 
 @derive(Copy, Eq, cli.Value) priv enum Format { Text, Json, Srt, Vtt }
+
+/// `setpriority`. In the background every thread of the process, also one that starts later and asks for more, has the class
+/// `QOS_CLASS_BACKGROUND`, and macOS slows its reading of files. A class set for a thread would not reach the others.
+priv extern service Priority { priv fn set(which: i32, process: u32, priority: i32) -> i32 fails { std.os.Errno } = "setpriority" }
+priv const PRIO_DARWIN_PROCESS: i32 = 4
+priv const PRIO_DARWIN_BG: i32 = 0x1000
 
 /// Where the app keeps the model and the encoder for the Neural Engine.
 priv fn installed(what: str) -> str needs { std.sys.Env } {
@@ -277,11 +285,12 @@ priv fn tune(folder: str, encoder: str)
 }
 
 pub fn main() -> u8 {
-    provide { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.PoolTasks } {
+    provide { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.PoolTasks, Priority } {
         try {
             match cli.parse<Command>(std.os.args())? {
-                .Transcribe { files, language, mode, model, layers, multiply, neural, timing, format } => {
+                .Transcribe { files, language, mode, model, layers, multiply, neural, timing, format, background } => {
                     if format is .Srt | .Vtt && files.len() != 1 { std.sys.Stdio.eprintln("srt and vtt take one FILE"); return 2 }
+                    if background { let _ = Priority.set(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)? }
                     if !transcribe(files, language, mode, model ?? installed("model"), layers, multiply, neural, if timing { .Json } else { format })? { return 1 }
                 }
                 .Tune { model, neural } => tune(model ?? installed("model"), neural ?? installed_encoder())?
