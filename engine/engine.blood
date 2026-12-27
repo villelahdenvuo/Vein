@@ -23,6 +23,13 @@ pub struct Said { pub part: audio.Part, pub words: Vec<Word>, pub cut: bool = fa
 
 pub fn Said.text(s: Said) -> str { std.text.join([w.text.clone() for w in s.words], "") }
 
+/// Whether this may be a language that the model does not know, so that the text is wrong. There it often repeats itself until the decoder has
+/// no room left. In the others it never did, so a tenth of the parts is enough to tell (docs/evidence.md).
+pub fn is_unknown_language(said: [Said]) -> bool {
+    let cut = [s.cut for s in said if s.cut].len()
+    cut > 0 && 10 * cut >= said.len()
+}
+
 /// A recording's text, part by part, and how it came about.
 pub struct Heard { pub said: Vec<Said>, pub tokens: u64, pub trace: schedule.Trace }
 

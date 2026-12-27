@@ -112,3 +112,10 @@ test "only a whole sentence between two pauses can be one that nobody said, and 
     leave_out(mut said, [alone[0], alone[2]])
     assert said[0].text() == "Made up. The" && said[1].text() == "pH value."
 }
+
+priv fn parts(cut: u64, all: u64) -> Vec<Said> { [Said { part: audio.Part { start: 0, end: 0 }, words: [], cut: i < cut } for i in 0..all] }
+
+test "one part in ten without an end tells of a language that the model does not know" {
+    assert is_unknown_language(parts(1, 1)) && is_unknown_language(parts(1, 10)) && is_unknown_language(parts(2, 11))
+    assert !is_unknown_language(parts(1, 11)) && !is_unknown_language(parts(0, 5)) && !is_unknown_language([])
+}
