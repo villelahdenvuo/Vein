@@ -11,6 +11,7 @@ A macOS app and engine, written in Blood, that transcribes speech with one model
 - [docs/blood.md](docs/blood.md): what Blood can and cannot do here
 - [docs/macos-audio.md](docs/macos-audio.md): recording and permissions
 - [docs/agent-interface.md](docs/agent-interface.md): the `vein` command
+- [docs/engine-command.md](docs/engine-command.md): `build/vein`, the engine for other programs
 - [CONTRIBUTING.md](CONTRIBUTING.md): building, checking, measuring, releasing
 - [tools/pack/model-page.md](tools/pack/model-page.md): how the model is made
 
